@@ -4,7 +4,12 @@ on:
   schedule:
     # Run every Tuesday at 03:00 Beijing Time (19:00 UTC)
     - cron: '0 19 * * 2,4'
-  workflow_dispatch: # Allow manual trigger
+  workflow_dispatch:
+    inputs:
+      force_package:
+        description: Create today's UTC release even if the index has not changed
+        type: boolean
+        default: false
 
 jobs:
   update:
@@ -37,52 +42,47 @@ jobs:
           UPSTREAM_SHA="$(git rev-parse FETCH_HEAD)"
           echo "UPSTREAM_SHA=$UPSTREAM_SHA" >> "$GITHUB_ENV"
 
-      - name: Check changes
+      - name: Sync mirror branches
         if: env.OLD_SHA != env.UPSTREAM_SHA
         env:
           GH_TOKEN: ${{ secrets.PUSH_PAT }}
           GITEE_TOKEN: ${{ secrets.GITEE_PUSH_PAT }}
           GITEE_USER: ${{ secrets.GITEE_PUSH_USER }}
         run: |
-          WATCH_PATH="packages entities config.toml"
-
           git reset --hard "$UPSTREAM_SHA"
 
           git push "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" HEAD:packages-index
           git push "https://${GITEE_USER}:${GITEE_TOKEN}@gitee.com/ruyisdk/packages-index.git" HEAD:main
 
-          if ! git diff --quiet "${OLD_SHA}" "${UPSTREAM_SHA}" -- ${WATCH_PATH}; then
-
-            TAR=images.tar.zstd
-            TAG=$(date -u +%Y%m%d)
-            RUN="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-            NOTE="Auto release https://github.com/ruyisdk/packages-index/tree/${UPSTREAM_SHA}"$'\n'"Action run: ${RUN}"
-            
-            tar --zstd -cf ${TAR} ${WATCH_PATH} LICENSE-Apache.txt README.md
-
-            gh release create "${TAG}" \
-              --title "${TAG}" \
-              --notes "${NOTE}" \
-              --target packages-index
-
-            gh release upload "${TAG}" "${TAR}"
-
-            # gitee release
-            REL_ID_JS=$(curl -X POST "https://gitee.com/api/v5/repos/ruyisdk/packages-index/releases" \
-              -H "Content-Type: application/json" \
-              -d "{
-                \"access_token\": \"${GITEE_TOKEN}\",
-                \"tag_name\": \"${TAG}\",
-                \"name\": \"${TAG}\",
-                \"body\": \"${NOTE}\",
-                \"target_commitish\": \"main\"
-              }")
-            REL_ID=$(echo "$REL_ID_JS" | jq -r '.id')
-            echo "Release id: ${REL_ID}"
-
-            curl -sS -X POST \
-              -F "access_token=${GITEE_TOKEN}" \
-              -F "file=@${TAR}" \
-              "https://gitee.com/api/v5/repos/ruyisdk/packages-index/releases/${REL_ID}/attach_files"
+      - name: Package the index
+        id: package
+        if: env.OLD_SHA != env.UPSTREAM_SHA || inputs.force_package
+        env:
+          FORCE_PACKAGE: ${{ inputs.force_package }}
+        run: |
+          paths=(packages entities config.toml plugins messages.toml)
+          if [[ "$FORCE_PACKAGE" != true ]] && git diff --quiet "$OLD_SHA" "$UPSTREAM_SHA" -- "${paths[@]}"; then
+            exit 0
           fi
+
+          tar --zstd -cf images.tar.zstd "${paths[@]}" LICENSE-Apache.txt README.md
+          echo "tag=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Publish dated release
+        if: steps.package.outputs.tag != ''
+        shell: bash
+        env:
+          TAG: ${{ steps.package.outputs.tag }}
+          GH_TOKEN: ${{ secrets.PUSH_PAT }}
+          GITEE_TOKEN: ${{ secrets.GITEE_PUSH_PAT }}
+        run: |
+          RUN="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          NOTE="Auto release https://github.com/ruyisdk/packages-index/tree/${UPSTREAM_SHA}"$'\n'"Action run: ${RUN}"
+          gh release create "$TAG" images.tar.zstd --title "$TAG" --notes "$NOTE" --target "$UPSTREAM_SHA"
+
+          api=https://gitee.com/api/v5/repos/ruyisdk/packages-index/releases
+          release_id=$(jq -n --arg tag "$TAG" --arg note "$NOTE" \
+            '{access_token: env.GITEE_TOKEN, tag_name: $tag, name: $tag, body: $note, target_commitish: env.UPSTREAM_SHA}' |
+            curl -fsS --json @- "$api" | jq -er '.id')
+          curl -fsS -F "access_token=${GITEE_TOKEN}" -F 'file=@images.tar.zstd' "$api/$release_id/attach_files"
 
